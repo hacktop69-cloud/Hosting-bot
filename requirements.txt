@@ -1,0 +1,17 @@
+pyTelegramBotAPI
+requests
+aiohttp
+python-dotenv
+httpx
+urllib3
+Pillow
+pydub
+yt-dlp
+openai
+python-telegram-bot
+Flask
+fastapi
+uvicorn
+youtube-search-python
+bs4
+lxml
