@@ -14,7 +14,7 @@
 - User container-এ host root, Docker socket বা অন্য ইউজারের workspace mount করা হয় না।
 - Docker memory limit: Free 20 MB, Starter 70 MB, Pro 250 MB; CPU quota 0.5 core, PID limit 128, Linux capabilities dropped, no-new-privileges enabled।
 - Package installation-এর জন্য sandbox-এর network access চালু।
-- Upload করা file admin-এর Telegram chat-এ backup পাঠানো হয়। User server file delete করলে Telegram backup থাকবে।
+- Upload করা file admin-এর Telegram chat-এ backup পাঠানো হয়। User file delete করলে server copy এবং ZIP-এর extracted files-ও মুছে যায়; Admin Telegram backup থাকবে।
 
 ## Bot features
 - .py/.js/.zip upload; zip path traversal check
