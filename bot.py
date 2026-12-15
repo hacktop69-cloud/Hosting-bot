@@ -1,4 +1,4 @@
-TOKEN=os.getenv("BOT_TOKEN","").strip()
+TOKEN=os.getenv("9098327635:AAHY08ACPzKpzeTawYjTHUxxnjTLg9M9VoE","9098327635:AAHY08ACPzKpzeTawYjTHUxxnjTLg9M9VoE").strip()
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from telegram import Update, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
