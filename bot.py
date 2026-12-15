@@ -8,7 +8,7 @@ from docker.errors import DockerException, NotFound, APIError
 
 TOKEN=os.getenv("BOT_TOKEN","").strip()
 ADMINS={int(x) for x in os.getenv("ADMIN_IDS","7233128595").split(",") if x.strip().isdigit()}
-DATA=Path(os.getenv("DATA_DIR","/data")); WORK=DATA/"workspaces"; DB=DATA/"nexhost.sqlite3"
+DATA=Path(os.getenv("DATA_DIR","/data")); WORK=DATA/"workspaces"; HOST_WORK=Path(os.getenv("HOST_WORK_DIR","/opt/nex-host/data/workspaces")); DB=DATA/"nexhost.sqlite3"
 WORK.mkdir(parents=True,exist_ok=True)
 logging.basicConfig(level=logging.INFO,format="%(asctime)s %(levelname)s %(message)s")
 log=logging.getLogger("nexhost")
@@ -72,7 +72,7 @@ def get_box(uid,create=True):
   if not create: return None
   ram,slots=limits(uid); mem=max(20,ram)*1024*1024
   return d.containers.run(IMAGE,["sh","-lc","while :; do sleep 3600; done"],name=box_name(uid),detach=True,
-   working_dir="/home/user",volumes={str(workspace(uid)):{"bind":"/home/user","mode":"rw"}},
+   working_dir="/home/user",volumes={str(HOST_WORK/str(uid)):{"bind":"/home/user","mode":"rw"}},
    mem_limit=mem,memswap_limit=mem, nano_cpus=500000000, pids_limit=128,
    network_mode="bridge",cap_drop=["ALL"],security_opt=["no-new-privileges:true"],
    read_only=False,tmpfs={"/tmp":"rw,noexec,nosuid,size=64m"},restart_policy={"Name":"unless-stopped"})
