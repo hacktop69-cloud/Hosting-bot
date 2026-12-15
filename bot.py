@@ -67,7 +67,10 @@ def workspace(uid):
  p=WORK/str(uid); p.mkdir(parents=True,exist_ok=True); return p
 def get_box(uid,create=True):
  d=client()
- try: return d.containers.get(box_name(uid))
+ try:
+  existing=d.containers.get(box_name(uid))
+  if create and existing.status!="running": existing.start()
+  return existing
  except NotFound:
   if not create: return None
   ram,slots=limits(uid); mem=max(20,ram)*1024*1024
