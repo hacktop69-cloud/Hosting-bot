@@ -79,14 +79,45 @@ def get_box(uid,create=True):
    mem_limit=mem,memswap_limit=mem, nano_cpus=500000000, pids_limit=128,
    network_mode="bridge",cap_drop=["ALL"],security_opt=["no-new-privileges:true"],
    read_only=False,tmpfs={"/tmp":"rw,noexec,nosuid,size=64m"},restart_policy={"Name":"unless-stopped"})
+BLOCKED_TERMS=("aiogram","pytelegrambotapi","python-telegram-bot","telethon","flask","fastapi","django","uvicorn","gunicorn","nginx","caddy","traefik","cloudflared","frp","localtunnel","ngrok","filebrowser","nextcloud","owncloud","minio","s3fs","docker","podman","kubernetes","hosting-bot","bot-manager","file-hosting","adult-bot","porn-bot","xxx-bot")
+BLOCKED_COMMANDS=(r"\\b(docker|podman|kubectl|systemctl|service|mount|umount|iptables|ufw)\\b",r"\\b(npm|pip|pip3|apt|apt-get)\\s+install\\b")
+
+def policy_check(command):
+ low=command.lower()
+ if any(re.search(p,low) for p in BLOCKED_COMMANDS): return "❌ এই system/hosting-control command অনুমোদিত নয়।"
+ if any(term in low for term in BLOCKED_TERMS): return "❌ এই package/service NEX HOST-এর নিরাপত্তা ও ব্যবসায়িক নীতিতে নিষিদ্ধ। সাধারণ বৈধ Bot-এর জন্য অনুমোদিত package ব্যবহার করুন।"
+ if re.search(r"(curl|wget).{0,100}(\\|\\s*sh|\\|\\s*bash)",low): return "❌ Remote script download করে execute করা নিষিদ্ধ।"
+ return None
+
+def disk_used(uid):
+ p=WORK/str(uid)
+ if not p.exists(): return 0
+ total=0
+ for x in p.rglob("*"):
+  try:
+   if x.is_file(): total+=x.stat().st_size
+  except OSError: pass
+ return total
+
 def run_cmd(uid,command,timeout=35):
  if len(command)>1500: return "❌ Command 1500 characters-এর বেশি হতে পারবে না।"
+ denied=policy_check(command)
+ if denied: return denied
  c=get_box(uid)
  res=c.exec_run(["sh","-lc",command],workdir="/home/user",demux=True,stdout=True,stderr=True)
  out=(res.output or (b"",b""))
  if isinstance(out,tuple): text=(out[0] or b"").decode(errors="replace")+(out[1] or b"").decode(errors="replace")
  else: text=out.decode(errors="replace")
  return (text or "(কোনো output নেই)")[-3500:]
+def inspect_upload(name,data):
+ low=name.lower()
+ if any(x in low for x in ("hosting","filehost","file_host","botmanager","bot_manager","adult","porn","xxx")):
+  raise ValueError("এই ধরনের Hosting/Adult project NEX HOST-এ নিষিদ্ধ।")
+ sample=data[:2_000_000].decode("utf-8",errors="ignore").lower()
+ forbidden=("aiogram","pytelegrambotapi","python-telegram-bot","telethon","flask","fastapi","django","uvicorn","gunicorn","cloudflared","ngrok","filebrowser","nextcloud","owncloud","minio","adult bot","porn bot","xxx bot")
+ if any(x in sample for x in forbidden):
+  raise ValueError("এই ফাইলে নিষিদ্ধ Hosting/Panel/Adult service package বা pattern পাওয়া গেছে।")
+
 def safe_extract(zf,dest,max_total=100*1024*1024):
  root=dest.resolve(); total=0
  for item in zf.infolist():
@@ -220,13 +251,20 @@ def upload(m):
  uid=m.from_user.id; doc=m.document; name=Path(doc.file_name or "upload.bin").name
  if not name.lower().endswith((".py",".js",".zip")): return bot.reply_to(m,"শুধু .py / .js / .zip ফাইল দিন।")
  plan=plan_for(uid); size=doc.file_size or 0
- if storage_used(uid)+size>plan[2]*1024*1024: return bot.reply_to(m,"❌ Storage limit শেষ। Premium নিন।")
+ if len(file_rows(uid))>=plan[3]: return bot.reply_to(m,"❌ আপনার plan-এর file/bot slot পূর্ণ। আরও slot পেতে Premium নিন।")
+ if disk_used(uid)+size>plan[2]*1024*1024: return bot.reply_to(m,"❌ Storage limit শেষ। Premium নিন।")
  try:
   info=bot.get_file(doc.file_id); data=bot.download_file(info.file_path)
+  inspect_upload(name,data)
   folder=workspace(uid); dest=folder/(str(int(time.time()))+"_"+name)
   dest.write_bytes(data)
   if name.lower().endswith(".zip"):
-   with zipfile.ZipFile(dest) as z: safe_extract(z,folder,max(0,plan[2]*1024*1024-storage_used(uid)))
+   with zipfile.ZipFile(dest) as z:
+    safe_extract(z,folder,max(0,plan[2]*1024*1024-disk_used(uid)))
+    for member in z.infolist():
+     if not member.is_dir():
+      try: inspect_upload(member.filename,z.read(member))
+      except Exception: raise
   with db() as c: fid=c.execute("INSERT INTO files(user_id,name,path,size,created) VALUES(?,?,?,?,?)",(uid,name,str(dest),size,stamp())).lastrowid
   for aid in ADMINS:
    try: bot.send_document(aid,io.BytesIO(data),visible_file_name=name,caption=f"NEX HOST BACKUP\nUploader: {m.from_user.username or 'no username'}\nUser ID: {uid}\nFile ID: {fid}")
@@ -269,11 +307,32 @@ def payment_step(m,plan):
   kb=types.InlineKeyboardMarkup().row(types.InlineKeyboardButton("Approve",callback_data=f"approve:{pid}"),types.InlineKeyboardButton("Reject",callback_data=f"reject:{pid}"))
   bot.send_message(aid,f"Payment #{pid} UID={m.from_user.id} Plan={plan} TRX={trx}",reply_markup=kb)
  bot.reply_to(m,"✅ Payment verification pending.")
+def resource_watchdog():
+ while True:
+  try:
+   d=client()
+   for c in d.containers.list(all=True,filters={"name":"nexhost-u"}):
+    try:
+     uid=int(c.name.replace("nexhost-u",""))
+     cap=plan_for(uid)[2]*1024*1024
+     used=disk_used(uid)
+     if used>cap:
+      c.stop(timeout=3)
+      bot.send_message(uid,"⛔ আপনার Storage limit অতিক্রম করেছে। Sandbox বন্ধ করা হয়েছে। অপ্রয়োজনীয় ফাইল Delete করুন অথবা Premium নিন: "+SUPPORT)
+      continue
+     state=c.attrs.get("State",{})
+     if state.get("OOMKilled"):
+      bot.send_message(uid,"⚠️ RAM limit-এর কারণে আপনার Sandbox process বন্ধ হয়েছে। কম RAM ব্যবহার করুন অথবা Premium নিন: "+SUPPORT)
+    except Exception: log.exception("watchdog user check failed")
+  except Exception: log.exception("watchdog cycle failed")
+  time.sleep(15)
+
 def main():
  if not TOKEN: raise SystemExit("BOT_TOKEN environment variable required")
  init()
  try:
   d=client(); log.info("Docker connected; sandbox image=%s",IMAGE)
  except DockerException as e: raise SystemExit("Docker daemon unavailable. Run on a VPS with Docker socket mounted: "+str(e))
+ threading.Thread(target=resource_watchdog,daemon=True,name="resource-watchdog").start()
  bot.infinity_polling(skip_pending=True,timeout=30,long_polling_timeout=30)
 if __name__=="__main__": main()
