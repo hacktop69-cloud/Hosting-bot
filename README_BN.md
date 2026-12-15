@@ -19,6 +19,10 @@
 ## Bot features
 - .py/.js/.zip upload; zip path traversal check
 - per-user shell command, file listing, run uploaded script, stop/restart controls
+- plan অনুযায়ী file/bot slot check এবং workspace-এর actual disk usage monitor
+- RAM OOM ও storage limit event শনাক্ত করে user-কে Premium/cleanup notice
+- সাধারণ Telegram Bot library (যেমন python-telegram-bot/aiogram/pyTelegramBotAPI) ব্লক করা হয় না
+- পরিচিত hosting panel, tunnel/proxy, Docker-control ও file-hosting service tools এবং adult/porn project signature ব্লক করার policy checks
 - plan display, referral, manual payment approval, admin summary and file inventory
 
 ## Security and production notes
