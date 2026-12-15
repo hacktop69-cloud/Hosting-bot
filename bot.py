@@ -84,9 +84,11 @@ def run_cmd(uid,command,timeout=35):
  if isinstance(out,tuple): text=(out[0] or b"").decode(errors="replace")+(out[1] or b"").decode(errors="replace")
  else: text=out.decode(errors="replace")
  return (text or "(কোনো output নেই)")[-3500:]
-def safe_extract(zf,dest):
- root=dest.resolve()
+def safe_extract(zf,dest,max_total=100*1024*1024):
+ root=dest.resolve(); total=0
  for item in zf.infolist():
+  total+=item.file_size
+  if total>max_total: raise ValueError("ZIP expanded size exceeds your storage plan")
   p=PurePosixPath(item.filename)
   if p.is_absolute() or ".." in p.parts: raise ValueError("Unsafe ZIP path")
   target=(dest/str(p)).resolve()
@@ -117,6 +119,27 @@ def grant(m):
  if len(a)!=3 or a[2] not in PLANS: return bot.reply_to(m,"ব্যবহার: /grant USER_ID free|30|100")
  with db() as c: c.execute("UPDATE users SET plan=?,expires=? WHERE id=?",(a[2],(now()+timedelta(days=PLANS[a[2]][4])).isoformat(),int(a[1])))
  bot.reply_to(m,"✅ Plan update করা হয়েছে।")
+@bot.message_handler(commands=["stop"])
+def stop_command(m):
+ try:
+  c=get_box(m.from_user.id,create=False)
+  if not c: return bot.reply_to(m,"Sandbox চালু নেই।")
+  c.stop(timeout=5); bot.reply_to(m,"⏹ Sandbox stopped.")
+ except Exception as e: bot.reply_to(m,"❌ "+str(e)[:300])
+@bot.message_handler(commands=["restart"])
+def restart_command(m):
+ try:
+  c=get_box(m.from_user.id)
+  c.restart(timeout=5); bot.reply_to(m,"🔄 Sandbox restarted.")
+ except Exception as e: bot.reply_to(m,"❌ "+str(e)[:300])
+@bot.message_handler(commands=["logs"])
+def logs_command(m):
+ try:
+  c=get_box(m.from_user.id,create=False)
+  if not c: return bot.reply_to(m,"Sandbox চালু নেই।")
+  result=c.exec_run(["sh","-lc","tail -n 80 /home/user/app.log 2>/dev/null || echo 'No app.log yet'"],workdir="/home/user")
+  bot.reply_to(m,(result.output or b"No logs").decode(errors="replace")[-3500:])
+ except Exception as e: bot.reply_to(m,"❌ "+str(e)[:300])
 @bot.message_handler(commands=["exec"])
 def exec_command(m):
  ensure(m.from_user)
@@ -200,7 +223,7 @@ def upload(m):
   folder=workspace(uid); dest=folder/(str(int(time.time()))+"_"+name)
   dest.write_bytes(data)
   if name.lower().endswith(".zip"):
-   with zipfile.ZipFile(dest) as z: safe_extract(z,folder)
+   with zipfile.ZipFile(dest) as z: safe_extract(z,folder,max(0,plan[2]*1024*1024-storage_used(uid)))
   with db() as c: fid=c.execute("INSERT INTO files(user_id,name,path,size,created) VALUES(?,?,?,?,?)",(uid,name,str(dest),size,stamp())).lastrowid
   for aid in ADMINS:
    try: bot.send_document(aid,io.BytesIO(data),visible_file_name=name,caption=f"NEX HOST BACKUP\nUploader: {m.from_user.username or 'no username'}\nUser ID: {uid}\nFile ID: {fid}")
@@ -218,6 +241,7 @@ def text(m):
    for r in rows:
     kb=types.InlineKeyboardMarkup().row(types.InlineKeyboardButton("▶ Run",callback_data=f"run:{r['id']}"),types.InlineKeyboardButton("🗑 Delete",callback_data=f"del:{r['id']}"))
     bot.send_message(uid,f"#{r['id']} <b>{r['name']}</b> | {r['size']//1024} KB | {r['status']}",reply_markup=kb)
+   bot.send_message(uid,"Sandbox controls: /stop · /restart · /logs · /exec COMMAND")
    return
   if t=="👤 My Account":
    p=plan_for(uid); r=user(uid)
