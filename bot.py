@@ -224,11 +224,16 @@ def callbacks(q):
   uid=q.from_user.id; fid=int(d.split(":")[1])
   with db() as c: row=c.execute("SELECT * FROM files WHERE id=? AND user_id=?",(fid,uid)).fetchone()
   if not row: return bot.answer_callback_query(q.id,"File not found")
-  try: Path(row["path"]).unlink(missing_ok=True)
+  try:
+   target=Path(row["path"])
+   if target.parent.name.endswith("_bundle"):
+    shutil.rmtree(target.parent,ignore_errors=True)
+   else:
+    target.unlink(missing_ok=True)
   except OSError: pass
   with db() as c: c.execute("DELETE FROM files WHERE id=?",(fid,))
   bot.answer_callback_query(q.id,"Deleted")
-  bot.send_message(uid,"🗑 Server file deleted. Admin Telegram backup remains.")
+  bot.send_message(uid,"🗑 Server file and its extracted ZIP contents deleted. Admin Telegram backup remains.")
   return
  if d.startswith("run:") or d.startswith("stop:") or d.startswith("restart:"):
   uid=q.from_user.id
@@ -256,15 +261,18 @@ def upload(m):
  try:
   info=bot.get_file(doc.file_id); data=bot.download_file(info.file_path)
   inspect_upload(name,data)
-  folder=workspace(uid); dest=folder/(str(int(time.time()))+"_"+name)
+  folder=workspace(uid)
+  if name.lower().endswith(".zip"):
+   bundle=folder/(str(int(time.time()))+"_bundle"); bundle.mkdir(parents=True,exist_ok=False)
+   dest=bundle/name
+  else:
+   bundle=None; dest=folder/(str(int(time.time()))+"_"+name)
   dest.write_bytes(data)
   if name.lower().endswith(".zip"):
    with zipfile.ZipFile(dest) as z:
-    safe_extract(z,folder,max(0,plan[2]*1024*1024-disk_used(uid)))
     for member in z.infolist():
-     if not member.is_dir():
-      try: inspect_upload(member.filename,z.read(member))
-      except Exception: raise
+     if not member.is_dir(): inspect_upload(member.filename,z.read(member))
+    safe_extract(z,bundle,max(0,plan[2]*1024*1024-disk_used(uid)))
   with db() as c: fid=c.execute("INSERT INTO files(user_id,name,path,size,created) VALUES(?,?,?,?,?)",(uid,name,str(dest),size,stamp())).lastrowid
   for aid in ADMINS:
    try: bot.send_document(aid,io.BytesIO(data),visible_file_name=name,caption=f"NEX HOST BACKUP\nUploader: {m.from_user.username or 'no username'}\nUser ID: {uid}\nFile ID: {fid}")
