@@ -1,15 +1,30 @@
-# NEX HOST MVP
+# NEX HOST — VPS setup
 
-Railway Variables: `BOT_TOKEN`, `ADMIN_IDS`, `DATA_DIR=/data`। `/data`-তে Persistent Volume mount করুন।
+এই branch-এ NEX HOST bot + per-user Docker sandbox implementation রয়েছে।
 
-## লোকাল রান (Python 3.10+)
-`pip install -r requirements.txt` চালান। তারপর `BOT_TOKEN` এবং `ADMIN_IDS` environment variable সেট করে `python bot.py` চালান। Android/Termux-এও একই নিয়ম; স্থায়ী hosting-এর জন্য Railway Variables ও Persistent Volume ব্যবহার করুন।
+## Ubuntu VPS setup
+1. Ubuntu VPS-এ Docker Engine এবং Docker Compose plugin ইনস্টল করুন।
+2. এই repository-এর `nex-hosting-mvp` branch download/clone করুন।
+3. `.env.example` কপি করে `.env` বানান এবং আপনার BOT_TOKEN বসান। Admin ID default `7233128595`।
+4. চালান: `chmod +x setup.sh && ./setup.sh`
 
-## রঙিন বাটন
-Telegram Bot API 9.4-এর native button style ব্যবহার করা হয়েছে: সবুজ (`success`), নীল (`primary`), লাল (`danger`)। পুরোনো Telegram client-এ রং নাও দেখা যেতে পারে; ৯ ফেব্রুয়ারি ২০২৬ বা তার পরের Telegram client প্রয়োজন।
+## Sandbox design
+- প্রতিটি Telegram user-এর জন্য আলাদা Docker container ও workspace।
+- ইউজার `/exec COMMAND` দিয়ে নিজের container-এ shell command চালায়; container-এর ভেতরে root, apt/pip/npm install অনুমোদিত।
+- User container-এ host root, Docker socket বা অন্য ইউজারের workspace mount করা হয় না।
+- Docker memory limit: Free 20 MB, Starter 70 MB, Pro 250 MB; CPU quota 0.5 core, PID limit 128, Linux capabilities dropped, no-new-privileges enabled।
+- Package installation-এর জন্য sandbox-এর network access চালু।
+- Upload করা file admin-এর Telegram chat-এ backup পাঠানো হয়। User server file delete করলে Telegram backup থাকবে।
 
-Admin: `/admin` summary/payment review, `/grant USER_ID free|30|100` manual activation.
+## Bot features
+- .py/.js/.zip upload; zip path traversal check
+- per-user shell command, file listing, run uploaded script, stop/restart controls
+- plan display, referral, manual payment approval, admin summary and file inventory
 
-Packages: Free 20MB RAM/100MB/1 slot/3 days; ৳30 70MB/250MB/1 slot/30 days; ৳100 250MB total/1GB/5 slots/30 days.
-
-গুরুত্বপূর্ণ: এই MVP ফাইল সংরক্ষণ, referral bonus, payment review ও plan activation করে। Untrusted user code এখনো চালায় না। নিরাপদ isolated runner, RAM/CPU enforcement, start/stop/logs এবং package sandbox পরের ধাপে যুক্ত করতে হবে.
+## Security and production notes
+- Docker socket bot container-এ mount করা হয়; এটি host-level privileged access-এর সমতুল্য। BOT_TOKEN ও bot source কেবল বিশ্বস্ত Admin-এর নিয়ন্ত্রণে রাখুন। User sandbox-এ Docker socket কখনো mount করবেন না।
+- এটি single-host starter architecture; hardened public multi-tenant service নয়। Production-এর আগে firewall/egress restrictions, disk quotas, audit logs, monitoring এবং independent security review প্রয়োজন।
+- Shell command message-based; interactive TTY applications সমর্থিত নয়।
+- 20/70/250 MB RAM খুব কম হতে পারে; Python/Node workloads OOM হতে পারে। Actual resource usage VPS ও workload-এর ওপর নির্ভর করে।
+- SQLite ও user workspaces `./data`-তে থাকে; persistent disk ও backup policy নিশ্চিত করুন।
+- Payments manual review; নিজের verified bKash/Nagad payment instructions যুক্ত করুন।
