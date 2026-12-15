@@ -7,7 +7,8 @@ services:
       BOT_TOKEN: ${BOT_TOKEN}
       ADMIN_IDS: ${ADMIN_IDS:-7233128595}
       DATA_DIR: /data
+      HOST_WORK_DIR: ${HOST_DATA_DIR:-/opt/nex-host/data}/workspaces
       SANDBOX_IMAGE: nexhost-sandbox:latest
     volumes:
+      - ${HOST_DATA_DIR:-/opt/nex-host/data}:/data
       - /var/run/docker.sock:/var/run/docker.sock
-      - ./data:/data
