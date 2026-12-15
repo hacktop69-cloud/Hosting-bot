@@ -2,7 +2,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 if [ ! -f .env ]; then
-  echo "Create .env first: BOT_TOKEN=your_bot_token and ADMIN_IDS=7233128595"
+  cp .env.example .env
+  echo "Edit .env and set BOT_TOKEN, then run this script again."
   exit 1
 fi
 docker build -f Sandbox.Dockerfile -t nexhost-sandbox:latest .
