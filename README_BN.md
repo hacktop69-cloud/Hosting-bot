@@ -5,7 +5,7 @@
 ## Ubuntu VPS setup
 1. Ubuntu VPS-এ Docker Engine এবং Docker Compose plugin ইনস্টল করুন।
 2. এই repository-এর `nex-hosting-mvp` branch download/clone করুন।
-3. `.env.example` কপি করে `.env` বানান এবং আপনার BOT_TOKEN বসান। Admin ID default `7233128595`।
+3. `.env.example` কপি করে `.env` বানান এবং আপনার BOT_TOKEN বসান। Admin ID default `7233128595`; setup script host data path-ও সেট করবে।
 4. চালান: `chmod +x setup.sh && ./setup.sh`
 
 ## Sandbox design
