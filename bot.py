@@ -1,125 +1,252 @@
-import os, sqlite3, logging
-TOKEN=os.getenv("BOT_TOKEN","").strip()
-from pathlib import Path
+import os, re, io, json, time, sqlite3, zipfile, shutil, logging, threading, subprocess
+from pathlib import Path, PurePosixPath
 from datetime import datetime, timedelta, timezone
-from telegram import Update, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
-from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, ContextTypes, filters
+import telebot
+from telebot import types
+import docker
+from docker.errors import DockerException, NotFound, APIError
 
+TOKEN=os.getenv("BOT_TOKEN","").strip()
 ADMINS={int(x) for x in os.getenv("ADMIN_IDS","7233128595").split(",") if x.strip().isdigit()}
-DATA=Path(os.getenv("DATA_DIR","/data")); UP=DATA/"uploads"; DB=DATA/"nexhost.sqlite3"
-UP.mkdir(parents=True,exist_ok=True)
-logging.basicConfig(level=logging.INFO)
+DATA=Path(os.getenv("DATA_DIR","/data")); WORK=DATA/"workspaces"; DB=DATA/"nexhost.sqlite3"
+WORK.mkdir(parents=True,exist_ok=True)
+logging.basicConfig(level=logging.INFO,format="%(asctime)s %(levelname)s %(message)s")
+log=logging.getLogger("nexhost")
+bot=telebot.TeleBot(TOKEN,parse_mode="HTML") if TOKEN else None
 PLANS={"free":("Free",20,100,1,3),"30":("Starter",70,250,1,30),"100":("Pro",250,1024,5,30)}
-MENU=ReplyKeyboardMarkup([
- [KeyboardButton("📤 Upload File",style="success"),KeyboardButton("📁 Check Files",style="success")],
- [KeyboardButton("💎 Buy Premium",style="primary"),KeyboardButton("👤 My Account",style="primary")],
- [KeyboardButton("🖥 Server Status",style="success"),KeyboardButton("🎁 Refer & Earn",style="success")],
- [KeyboardButton("📦 Install Packages",style="primary"),KeyboardButton("☎️ Contact Support",style="danger")]
-],resize_keyboard=True)
-def conn():
- c=sqlite3.connect(DB); c.row_factory=sqlite3.Row; return c
+IMAGE=os.getenv("SANDBOX_IMAGE","nexhost-sandbox:latest")
+SUPPORT="@Naeem_mobs"
+db_lock=threading.RLock()
 def now(): return datetime.now(timezone.utc)
+def stamp(): return now().isoformat()
+def db():
+ c=sqlite3.connect(DB,timeout=30); c.row_factory=sqlite3.Row; return c
 def init():
- with conn() as c:
-  c.executescript("""CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,username TEXT,plan TEXT,expires TEXT,created TEXT);
+ with db_lock,db() as c:
+  c.executescript("""
+  CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,username TEXT,plan TEXT DEFAULT 'free',expires TEXT,created TEXT);
   CREATE TABLE IF NOT EXISTS files(id INTEGER PRIMARY KEY AUTOINCREMENT,user_id INTEGER,name TEXT,path TEXT,size INTEGER,created TEXT,status TEXT DEFAULT 'stored');
   CREATE TABLE IF NOT EXISTS payments(id INTEGER PRIMARY KEY AUTOINCREMENT,user_id INTEGER,plan TEXT,trx TEXT,status TEXT DEFAULT 'pending',created TEXT);
   CREATE TABLE IF NOT EXISTS referrals(referrer INTEGER,referred INTEGER UNIQUE,created TEXT);
-  CREATE TABLE IF NOT EXISTS packages(id INTEGER PRIMARY KEY AUTOINCREMENT,user_id INTEGER,name TEXT,status TEXT DEFAULT 'pending',created TEXT);""")
-def admin(uid): return uid in ADMINS
-def getuser(uid):
- with conn() as c: return c.execute("SELECT * FROM users WHERE id=?",(uid,)).fetchone()
+  CREATE TABLE IF NOT EXISTS packages(id INTEGER PRIMARY KEY AUTOINCREMENT,user_id INTEGER,name TEXT,status TEXT DEFAULT 'installed',created TEXT);
+  """)
+def is_admin(uid): return uid in ADMINS
 def ensure(u,ref=None):
- with conn() as c:
-  if not c.execute("SELECT id FROM users WHERE id=?",(u.id,)).fetchone():
-   c.execute("INSERT INTO users VALUES(?,?,?,?,?)",(u.id,u.username or "","free",(now()+timedelta(days=3)).isoformat(),now().isoformat()))
-   if ref and ref!=u.id and c.execute("SELECT id FROM users WHERE id=?",(ref,)).fetchone():
-    cur=c.execute("INSERT OR IGNORE INTO referrals VALUES(?,?,?)",(ref,u.id,now().isoformat()))
-    if cur.rowcount:
-     r=c.execute("SELECT expires FROM users WHERE id=?",(ref,)).fetchone()
-     exp=datetime.fromisoformat(r["expires"]); c.execute("UPDATE users SET expires=? WHERE id=?",(max(now(),exp)+timedelta(days=3),ref))
-async def start(u,ctx):
+ with db_lock,db() as c:
+  if c.execute("SELECT id FROM users WHERE id=?",(u.id,)).fetchone(): return
+  c.execute("INSERT INTO users(id,username,plan,expires,created) VALUES(?,?,?,?,?)",(u.id,u.username or "","free",(now()+timedelta(days=3)).isoformat(),stamp()))
+  if ref and ref!=u.id and c.execute("SELECT id FROM users WHERE id=?",(ref,)).fetchone():
+   cur=c.execute("INSERT OR IGNORE INTO referrals VALUES(?,?,?)",(ref,u.id,stamp()))
+   if cur.rowcount:
+    row=c.execute("SELECT expires FROM users WHERE id=?",(ref,)).fetchone()
+    exp=datetime.fromisoformat(row["expires"])
+    c.execute("UPDATE users SET expires=? WHERE id=?",(max(now(),exp)+timedelta(days=3),ref))
+def user(uid):
+ with db() as c: return c.execute("SELECT * FROM users WHERE id=?",(uid,)).fetchone()
+def plan_for(uid):
+ r=user(uid)
+ if not r: return PLANS["free"]
+ try:
+  if datetime.fromisoformat(r["expires"])<now(): return PLANS["free"]
+ except Exception: pass
+ return PLANS.get(r["plan"],PLANS["free"])
+def menu(uid):
+ k=types.ReplyKeyboardMarkup(resize_keyboard=True)
+ k.row(types.KeyboardButton("📤 Upload File"),types.KeyboardButton("📁 Check Files"))
+ k.row(types.KeyboardButton("💎 Buy Premium"),types.KeyboardButton("👤 My Account"))
+ k.row(types.KeyboardButton("🖥 Server Status"),types.KeyboardButton("🎁 Refer & Earn"))
+ k.row(types.KeyboardButton("📦 Install Packages"),types.KeyboardButton("☎️ Contact Support"))
+ if is_admin(uid): k.row(types.KeyboardButton("🛠 Admin Panel"))
+ return k
+def client():
+ return docker.from_env(timeout=15)
+def limits(uid):
+ p=plan_for(uid); return p[1],p[3]
+def box_name(uid): return "nexhost-u"+str(uid)
+def workspace(uid):
+ p=WORK/str(uid); p.mkdir(parents=True,exist_ok=True); return p
+def get_box(uid,create=True):
+ d=client()
+ try: return d.containers.get(box_name(uid))
+ except NotFound:
+  if not create: return None
+  ram,slots=limits(uid); mem=max(20,ram)*1024*1024
+  return d.containers.run(IMAGE,["sh","-lc","while :; do sleep 3600; done"],name=box_name(uid),detach=True,
+   working_dir="/home/user",volumes={str(workspace(uid)):{"bind":"/home/user","mode":"rw"}},
+   mem_limit=mem,memswap_limit=mem, nano_cpus=500000000, pids_limit=128,
+   network_mode="bridge",cap_drop=["ALL"],security_opt=["no-new-privileges:true"],
+   read_only=False,tmpfs={"/tmp":"rw,noexec,nosuid,size=64m"},restart_policy={"Name":"unless-stopped"})
+def run_cmd(uid,command,timeout=35):
+ if len(command)>1500: return "❌ Command 1500 characters-এর বেশি হতে পারবে না।"
+ c=get_box(uid)
+ res=c.exec_run(["sh","-lc",command],workdir="/home/user",demux=True,stdout=True,stderr=True)
+ out=(res.output or (b"",b""))
+ if isinstance(out,tuple): text=(out[0] or b"").decode(errors="replace")+(out[1] or b"").decode(errors="replace")
+ else: text=out.decode(errors="replace")
+ return (text or "(কোনো output নেই)")[-3500:]
+def safe_extract(zf,dest):
+ root=dest.resolve()
+ for item in zf.infolist():
+  p=PurePosixPath(item.filename)
+  if p.is_absolute() or ".." in p.parts: raise ValueError("Unsafe ZIP path")
+  target=(dest/str(p)).resolve()
+  if root not in target.parents and target!=root: raise ValueError("Unsafe ZIP path")
+  if item.file_size>50*1024*1024: raise ValueError("ZIP entry too large")
+ zf.extractall(dest)
+def file_rows(uid):
+ with db() as c: return c.execute("SELECT * FROM files WHERE user_id=? ORDER BY id DESC",(uid,)).fetchall()
+def storage_used(uid):
+ with db() as c: return c.execute("SELECT COALESCE(SUM(size),0) n FROM files WHERE user_id=?",(uid,)).fetchone()["n"]
+def send_long(chat,text):
+ for i in range(0,len(text),3900): bot.send_message(chat,text[i:i+3900])
+@bot.message_handler(commands=["start"])
+def start(m):
  ref=None
- if ctx.args:
-  try: ref=int(ctx.args[0])
+ if len(m.text.split())>1:
+  try: ref=int(m.text.split()[1])
   except: pass
- ensure(u.effective_user,ref)
- await u.message.reply_text("👋 Welcome to NEX HOST!\nUpload file অথবা menu থেকে service বেছে নিন।",reply_markup=MENU)
-async def account(u,ctx):
- r=getuser(u.effective_user.id); p=PLANS[r["plan"]]
- with conn() as c: n=c.execute("SELECT COUNT(*) n FROM files WHERE user_id=?",(r["id"],)).fetchone()["n"]
- await u.message.reply_text(f"👤 My Account\nPlan: {p[0]}\nRAM: {p[1]} MB\nStorage: {p[2]} MB\nSlots: {p[3]}\nFiles: {n}\nExpiry: {r['expires']}")
-async def buy(u,ctx):
- await u.message.reply_text("💎 Premium packages:",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("৳30 / 30 days",callback_data="buy:30")],[InlineKeyboardButton("৳100 / 30 days",callback_data="buy:100")]]))
-async def cb(u,ctx):
- q=u.callback_query; await q.answer(); d=q.data
- if d.startswith("buy:"):
-  ctx.user_data["plan"]=d.split(":")[1]; await q.message.reply_text("bKash/Nagad payment করে পাঠান: TRX YOUR_TRANSACTION_ID")
- elif d.startswith("approve:") and admin(q.from_user.id):
-  _,pid,plan=d.split(":")
-  with conn() as c:
-   pay=c.execute("SELECT * FROM payments WHERE id=? AND status='pending'",(int(pid),)).fetchone()
-   if not pay: return await q.message.reply_text("Already processed.")
-   p=PLANS[plan]; c.execute("UPDATE users SET plan=?,expires=? WHERE id=?",(plan,(now()+timedelta(days=p[4])).isoformat(),pay["user_id"])); c.execute("UPDATE payments SET status='approved' WHERE id=?",(int(pid),))
-  await ctx.bot.send_message(pay["user_id"],f"✅ {PLANS[plan][0]} hosting activated for 30 days."); await q.edit_message_text("Activated.")
- elif d.startswith("reject:") and admin(q.from_user.id):
-  with conn() as c: c.execute("UPDATE payments SET status='rejected' WHERE id=?",(int(d.split(":")[1]),))
-  await q.edit_message_text("Rejected.")
-async def text(u,ctx):
- m=(u.message.text or "").strip(); uid=u.effective_user.id; ensure(u.effective_user)
- if m=="👤 My Account": return await account(u,ctx)
- if m=="💎 Buy Premium": return await buy(u,ctx)
- if m=="📤 Upload File":
-  ctx.user_data["upload"]=True; return await u.message.reply_text("একটি .py / .js / .zip ফাইল পাঠান।")
- if m=="📁 Check Files":
-  with conn() as c: rows=c.execute("SELECT id,name,size,status FROM files WHERE user_id=? ORDER BY id DESC",(uid,)).fetchall()
-  return await u.message.reply_text("\n".join(f"#{r['id']} {r['name']} — {r['size']//1024} KB ({r['status']})" for r in rows) or "কোনো ফাইল নেই।")
- if m=="🖥 Server Status": return await u.message.reply_text("🟢 NEX HOST bot online. Runner setup pending.")
- if m=="🎁 Refer & Earn":
-  me=await ctx.bot.get_me(); return await u.message.reply_text(f"আপনার লিংক: https://t.me/{me.username}?start={uid}\nSuccessful referral = Free plan-এ +৩ দিন।")
- if m=="📦 Install Packages":
-  ctx.user_data["pkg"]=True; return await u.message.reply_text("Package name লিখুন (যেমন requests / express)।")
- if m=="☎️ Contact Support": return await u.message.reply_text("Support: Admin-এর সাথে যোগাযোগ করুন।")
- if ctx.user_data.pop("pkg",False):
-  if len(m)>100 or not all(ch.isalnum() or ch in "-_.@" for ch in m): return await u.message.reply_text("Invalid package name.")
-  with conn() as c: c.execute("INSERT INTO packages(user_id,name,created) VALUES(?,?,?)",(uid,m,now().isoformat()))
-  return await u.message.reply_text("✅ Package request saved. Admin review করবে।")
- if m.startswith("TRX ") and ctx.user_data.get("plan"):
-  plan=ctx.user_data.pop("plan"); trx=m[4:].strip()
-  with conn() as c: pid=c.execute("INSERT INTO payments(user_id,plan,trx,created) VALUES(?,?,?,?)",(uid,plan,trx,now().isoformat())).lastrowid
-  for aid in ADMINS:
-   kb=InlineKeyboardMarkup([[InlineKeyboardButton("Approve",callback_data=f"approve:{pid}:{plan}"),InlineKeyboardButton("Reject",callback_data=f"reject:{pid}")]])
-   await ctx.bot.send_message(aid,f"Payment #{pid} | User {uid} | ৳{plan} | TRX {trx}",reply_markup=kb)
-  return await u.message.reply_text("✅ Payment verification pending.")
- await u.message.reply_text("Menu থেকে option বেছে নিন।",reply_markup=MENU)
-async def upload(u,ctx):
- ensure(u.effective_user); doc=u.message.document; name=Path(doc.file_name or "file").name
- if not name.lower().endswith((".py",".js",".zip")): return await u.message.reply_text("শুধু .py/.js/.zip")
- r=getuser(u.effective_user.id); p=PLANS[r["plan"]]
- with conn() as c: used=c.execute("SELECT COALESCE(SUM(size),0) n FROM files WHERE user_id=?",(r["id"],)).fetchone()["n"]
- if used+doc.file_size>p[2]*1024*1024: return await u.message.reply_text("❌ Storage limit exceeded.")
- folder=UP/str(r["id"]); folder.mkdir(exist_ok=True); dest=folder/(str(int(now().timestamp()))+"_"+name)
- f=await ctx.bot.get_file(doc.file_id); await f.download_to_drive(dest)
- with conn() as c: c.execute("INSERT INTO files(user_id,name,path,size,created) VALUES(?,?,?,?,?)",(r["id"],name,str(dest),doc.file_size,now().isoformat()))
- await u.message.reply_text("✅ File stored. User-code auto-run এখনো চালু নয়; isolated runner ছাড়া চালানো নিরাপদ নয়।")
-async def adminpanel(u,ctx):
- if not admin(u.effective_user.id): return
- with conn() as c:
-  users=c.execute("SELECT COUNT(*) n FROM users").fetchone()["n"]; files=c.execute("SELECT COUNT(*) n FROM files").fetchone()["n"]; pays=c.execute("SELECT * FROM payments WHERE status='pending' ORDER BY id DESC LIMIT 10").fetchall()
- await u.message.reply_text(f"🛠 ADMIN\nUsers: {users}\nFiles: {files}\nPending payments: {len(pays)}")
+ ensure(m.from_user,ref)
+ bot.send_message(m.chat.id,"👋 <b>Welcome to NEX HOST</b>\nআপনার আলাদা Sandbox প্রস্তুত করুন। Menu থেকে শুরু করুন।",reply_markup=menu(m.from_user.id))
+@bot.message_handler(commands=["admin"])
+def admin_cmd(m):
+ if is_admin(m.from_user.id): admin_panel(m)
+@bot.message_handler(commands=["grant"])
+def grant(m):
+ if not is_admin(m.from_user.id): return
+ a=m.text.split()
+ if len(a)!=3 or a[2] not in PLANS: return bot.reply_to(m,"ব্যবহার: /grant USER_ID free|30|100")
+ with db() as c: c.execute("UPDATE users SET plan=?,expires=? WHERE id=?",(a[2],(now()+timedelta(days=PLANS[a[2]][4])).isoformat(),int(a[1])))
+ bot.reply_to(m,"✅ Plan update করা হয়েছে।")
+@bot.message_handler(commands=["exec"])
+def exec_command(m):
+ ensure(m.from_user)
+ cmd=m.text.partition(" ")[2].strip()
+ if not cmd: return bot.reply_to(m,"ব্যবহার: /exec ls -la\nযেকোনো shell command আপনার নিজের Sandbox-এ চলবে।")
+ try: send_long(m.chat.id,run_cmd(m.from_user.id,cmd))
+ except Exception as e: bot.reply_to(m,"❌ Sandbox error: "+str(e)[:500])
+@bot.message_handler(func=lambda m: m.text=="🛠 Admin Panel")
+def admin_menu(m): admin_panel(m)
+def admin_panel(m):
+ if not is_admin(m.from_user.id): return
+ with db() as c:
+  u=c.execute("SELECT COUNT(*) n FROM users").fetchone()["n"]
+  f=c.execute("SELECT COUNT(*) n FROM files").fetchone()["n"]
+  p=c.execute("SELECT COUNT(*) n FROM payments WHERE status='pending'").fetchone()["n"]
+  rows=c.execute("SELECT id,user_id,name,size,created FROM files ORDER BY id DESC LIMIT 30").fetchall()
+  pays=c.execute("SELECT * FROM payments WHERE status='pending' ORDER BY id DESC LIMIT 10").fetchall()
+ bot.send_message(m.chat.id,f"🛠 <b>NEX HOST ADMIN</b>\nUsers: {u}\nFiles: {f}\nPending payments: {p}\n\nRecent files:")
+ for x in rows:
+  bot.send_message(m.chat.id,f"#{x['id']} | UID {x['user_id']} | {x['name']} | {x['size']} bytes | {x['created']}")
  for x in pays:
-  kb=InlineKeyboardMarkup([[InlineKeyboardButton("Approve",callback_data=f"approve:{x['id']}:{x['plan']}"),InlineKeyboardButton("Reject",callback_data=f"reject:{x['id']}")]])
-  await u.message.reply_text(f"#{x['id']} user={x['user_id']} plan={x['plan']} trx={x['trx']}",reply_markup=kb)
-async def grant(u,ctx):
- if not admin(u.effective_user.id): return
- if len(ctx.args)!=2 or ctx.args[1] not in PLANS: return await u.message.reply_text("Usage: /grant USER_ID free|30|100")
- uid=int(ctx.args[0]); plan=ctx.args[1]; p=PLANS[plan]
- with conn() as c: c.execute("UPDATE users SET plan=?,expires=? WHERE id=?",(plan,(now()+timedelta(days=p[4])).isoformat(),uid))
- await ctx.bot.send_message(uid,f"🎉 Admin activated {p[0]} hosting."); await u.message.reply_text("✅ Activated.")
+  kb=types.InlineKeyboardMarkup().row(types.InlineKeyboardButton("Approve",callback_data=f"approve:{x['id']}"),types.InlineKeyboardButton("Reject",callback_data=f"reject:{x['id']}"))
+  bot.send_message(m.chat.id,f"Payment #{x['id']} UID={x['user_id']} plan={x['plan']} TRX={x['trx']}",reply_markup=kb)
+@bot.callback_query_handler(func=lambda q: True)
+def callbacks(q):
+ d=q.data or ""
+ if d.startswith("approve:") or d.startswith("reject:"):
+  if not is_admin(q.from_user.id): return bot.answer_callback_query(q.id,"Admin only")
+  pid=int(d.split(":")[1])
+  with db() as c:
+   pay=c.execute("SELECT * FROM payments WHERE id=? AND status='pending'",(pid,)).fetchone()
+   if not pay: return bot.answer_callback_query(q.id,"Already processed")
+   status="approved" if d.startswith("approve:") else "rejected"
+   c.execute("UPDATE payments SET status=? WHERE id=?",(status,pid))
+   if status=="approved":
+    p=PLANS[pay["plan"]]; c.execute("UPDATE users SET plan=?,expires=? WHERE id=?",(pay["plan"],(now()+timedelta(days=p[4])).isoformat(),pay["user_id"]))
+  bot.answer_callback_query(q.id,status)
+  bot.send_message(pay["user_id"],"✅ আপনার Hosting Plan চালু হয়েছে।" if status=="approved" else "❌ Payment rejected.")
+  return
+ if d.startswith("del:"):
+  uid=q.from_user.id; fid=int(d.split(":")[1])
+  with db() as c: row=c.execute("SELECT * FROM files WHERE id=? AND user_id=?",(fid,uid)).fetchone()
+  if not row: return bot.answer_callback_query(q.id,"File not found")
+  try: Path(row["path"]).unlink(missing_ok=True)
+  except OSError: pass
+  with db() as c: c.execute("DELETE FROM files WHERE id=?",(fid,))
+  bot.answer_callback_query(q.id,"Deleted")
+  bot.send_message(uid,"🗑 Server file deleted. Admin Telegram backup remains.")
+  return
+ if d.startswith("run:") or d.startswith("stop:") or d.startswith("restart:"):
+  uid=q.from_user.id
+  try:
+   c=get_box(uid)
+   if d.startswith("stop:"): c.stop(timeout=5); msg="Stopped"
+   elif d.startswith("restart:"): c.restart(timeout=5); msg="Restarted"
+   else:
+    fid=int(d.split(":")[1])
+    with db() as dbx: row=dbx.execute("SELECT * FROM files WHERE id=? AND user_id=?",(fid,uid)).fetchone()
+    if not row: raise ValueError("File missing")
+    ext=Path(row["name"]).suffix.lower(); cmd=f"python /home/user/{Path(row['path']).name}" if ext==".py" else f"node /home/user/{Path(row['path']).name}" if ext==".js" else "echo 'ZIP extracted; choose a .py or .js file with /exec'"
+    c.exec_run(["sh","-lc",cmd+" > /home/user/app.log 2>&1 &"],workdir="/home/user")
+    msg="Started"
+   bot.answer_callback_query(q.id,msg); bot.send_message(uid,"✅ "+msg)
+  except Exception as e: bot.answer_callback_query(q.id,str(e)[:180],show_alert=True)
+@bot.message_handler(content_types=["document"])
+def upload(m):
+ ensure(m.from_user)
+ uid=m.from_user.id; doc=m.document; name=Path(doc.file_name or "upload.bin").name
+ if not name.lower().endswith((".py",".js",".zip")): return bot.reply_to(m,"শুধু .py / .js / .zip ফাইল দিন।")
+ plan=plan_for(uid); size=doc.file_size or 0
+ if storage_used(uid)+size>plan[2]*1024*1024: return bot.reply_to(m,"❌ Storage limit শেষ। Premium নিন।")
+ try:
+  info=bot.get_file(doc.file_id); data=bot.download_file(info.file_path)
+  folder=workspace(uid); dest=folder/(str(int(time.time()))+"_"+name)
+  dest.write_bytes(data)
+  if name.lower().endswith(".zip"):
+   with zipfile.ZipFile(dest) as z: safe_extract(z,folder)
+  with db() as c: fid=c.execute("INSERT INTO files(user_id,name,path,size,created) VALUES(?,?,?,?,?)",(uid,name,str(dest),size,stamp())).lastrowid
+  for aid in ADMINS:
+   try: bot.send_document(aid,io.BytesIO(data),visible_file_name=name,caption=f"NEX HOST BACKUP\nUploader: {m.from_user.username or 'no username'}\nUser ID: {uid}\nFile ID: {fid}")
+   except Exception: log.exception("Admin backup delivery failed")
+  bot.reply_to(m,f"✅ <b>{name}</b> Sandbox workspace-এ রাখা হয়েছে।\nFile ID: {fid}\nAdmin Telegram-এ backup পাঠানো হয়েছে।")
+ except Exception as e: bot.reply_to(m,"❌ Upload failed: "+str(e)[:400])
+@bot.message_handler(func=lambda m: m.text is not None)
+def text(m):
+ ensure(m.from_user); uid=m.from_user.id; t=m.text.strip()
+ try:
+  if t=="📤 Upload File": return bot.reply_to(m,"এখন .py / .js / .zip ফাইল পাঠান।")
+  if t=="📁 Check Files":
+   rows=file_rows(uid)
+   if not rows: return bot.reply_to(m,"কোনো ফাইল নেই।")
+   for r in rows:
+    kb=types.InlineKeyboardMarkup().row(types.InlineKeyboardButton("▶ Run",callback_data=f"run:{r['id']}"),types.InlineKeyboardButton("🗑 Delete",callback_data=f"del:{r['id']}"))
+    bot.send_message(uid,f"#{r['id']} <b>{r['name']}</b> | {r['size']//1024} KB | {r['status']}",reply_markup=kb)
+   return
+  if t=="👤 My Account":
+   p=plan_for(uid); r=user(uid)
+   return bot.reply_to(m,f"👤 Account\nPlan: {p[0]}\nRAM: {p[1]} MB\nStorage: {p[2]} MB\nSlots: {p[3]}\nUsed: {storage_used(uid)//1024} KB\nExpiry: {r['expires']}")
+  if t=="🖥 Server Status":
+   c=get_box(uid); return bot.reply_to(m,f"🟢 Sandbox: {c.status}\nRAM limit: {plan_for(uid)[1]} MB\nCommand: /exec COMMAND")
+  if t=="🎁 Refer & Earn":
+   me=bot.get_me(); return bot.reply_to(m,f"https://t.me/{me.username}?start={uid}\nSuccessful referral: Free plan +3 days.")
+  if t=="📦 Install Packages":
+   return bot.reply_to(m,"Package name পাঠান: <code>/exec pip install requests</code> অথবা <code>/exec apt-get update && apt-get install -y curl</code>\nএগুলো আপনার Sandbox-এর ভেতরে চলবে।")
+  if t=="💎 Buy Premium":
+   kb=types.InlineKeyboardMarkup().row(types.InlineKeyboardButton("৳30 / 30 days",callback_data="buy:30")).row(types.InlineKeyboardButton("৳100 / 30 days",callback_data="buy:100"))
+   return bot.reply_to(m,"bKash/Nagad payment করে TRX পাঠান। Support: "+SUPPORT,reply_markup=kb)
+  if t=="☎️ Contact Support": return bot.reply_to(m,"Support: "+SUPPORT)
+  if t.startswith("/exec "): return send_long(uid,run_cmd(uid,t[6:]))
+ except Exception as e: bot.reply_to(m,"❌ "+str(e)[:500])
+@bot.callback_query_handler(func=lambda q: q.data and q.data.startswith("buy:"))
+def buy_callback(q):
+ plan=q.data.split(":")[1]
+ if plan not in ("30","100"): return
+ bot.answer_callback_query(q.id)
+ bot.send_message(q.message.chat.id,"bKash/Nagad-এ পেমেন্ট করে লিখুন: <code>TRX YOUR_TRANSACTION_ID</code>\nSupport: "+SUPPORT)
+ bot.register_next_step_handler_by_chat_id(q.message.chat.id,lambda m: payment_step(m,plan))
+def payment_step(m,plan):
+ trx=(m.text or "").replace("TRX","",1).strip()
+ if not trx: return bot.reply_to(m,"Transaction ID দিন।")
+ with db() as c: pid=c.execute("INSERT INTO payments(user_id,plan,trx,created) VALUES(?,?,?,?)",(m.from_user.id,plan,trx,stamp())).lastrowid
+ for aid in ADMINS:
+  kb=types.InlineKeyboardMarkup().row(types.InlineKeyboardButton("Approve",callback_data=f"approve:{pid}"),types.InlineKeyboardButton("Reject",callback_data=f"reject:{pid}"))
+  bot.send_message(aid,f"Payment #{pid} UID={m.from_user.id} Plan={plan} TRX={trx}",reply_markup=kb)
+ bot.reply_to(m,"✅ Payment verification pending.")
 def main():
  if not TOKEN: raise SystemExit("BOT_TOKEN environment variable required")
- init(); app=Application.builder().token(TOKEN).build()
- app.add_handler(CommandHandler("start",start)); app.add_handler(CommandHandler("admin",adminpanel)); app.add_handler(CommandHandler("grant",grant))
- app.add_handler(CallbackQueryHandler(cb)); app.add_handler(MessageHandler(filters.Document.ALL,upload)); app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND,text))
- app.run_polling(drop_pending_updates=True)
+ init()
+ try:
+  d=client(); log.info("Docker connected; sandbox image=%s",IMAGE)
+ except DockerException as e: raise SystemExit("Docker daemon unavailable. Run on a VPS with Docker socket mounted: "+str(e))
+ bot.infinity_polling(skip_pending=True,timeout=30,long_polling_timeout=30)
 if __name__=="__main__": main()
