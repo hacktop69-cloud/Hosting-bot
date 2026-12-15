@@ -79,14 +79,14 @@ def get_box(uid,create=True):
    mem_limit=mem,memswap_limit=mem, nano_cpus=500000000, pids_limit=128,
    network_mode="bridge",cap_drop=["ALL"],security_opt=["no-new-privileges:true"],
    read_only=False,tmpfs={"/tmp":"rw,noexec,nosuid,size=64m"},restart_policy={"Name":"unless-stopped"})
-BLOCKED_TERMS=("aiogram","pytelegrambotapi","python-telegram-bot","telethon","flask","fastapi","django","uvicorn","gunicorn","nginx","caddy","traefik","cloudflared","frp","localtunnel","ngrok","filebrowser","nextcloud","owncloud","minio","s3fs","docker","podman","kubernetes","hosting-bot","bot-manager","file-hosting","adult-bot","porn-bot","xxx-bot")
-BLOCKED_COMMANDS=(r"\\b(docker|podman|kubectl|systemctl|service|mount|umount|iptables|ufw)\\b",r"\\b(npm|pip|pip3|apt|apt-get)\\s+install\\b")
+BLOCKED_TERMS=("nginx","caddy","traefik","cloudflared","frp","localtunnel","ngrok","filebrowser","nextcloud","owncloud","minio","s3fs","docker","podman","kubernetes","hosting-bot","bot-manager","file-hosting","adult-bot","porn-bot","xxx-bot","pornhub","xvideos")
+BLOCKED_COMMANDS=(r"\b(docker|podman|kubectl|systemctl|service|mount|umount|iptables|ufw)\b",)
 
 def policy_check(command):
  low=command.lower()
  if any(re.search(p,low) for p in BLOCKED_COMMANDS): return "❌ এই system/hosting-control command অনুমোদিত নয়।"
  if any(term in low for term in BLOCKED_TERMS): return "❌ এই package/service NEX HOST-এর নিরাপত্তা ও ব্যবসায়িক নীতিতে নিষিদ্ধ। সাধারণ বৈধ Bot-এর জন্য অনুমোদিত package ব্যবহার করুন।"
- if re.search(r"(curl|wget).{0,100}(\\|\\s*sh|\\|\\s*bash)",low): return "❌ Remote script download করে execute করা নিষিদ্ধ।"
+ if re.search(r"(curl|wget).{0,100}(\|\s*sh|\|\s*bash)",low): return "❌ Remote script download করে execute করা নিষিদ্ধ।"
  return None
 
 def disk_used(uid):
@@ -114,7 +114,7 @@ def inspect_upload(name,data):
  if any(x in low for x in ("hosting","filehost","file_host","botmanager","bot_manager","adult","porn","xxx")):
   raise ValueError("এই ধরনের Hosting/Adult project NEX HOST-এ নিষিদ্ধ।")
  sample=data[:2_000_000].decode("utf-8",errors="ignore").lower()
- forbidden=("aiogram","pytelegrambotapi","python-telegram-bot","telethon","flask","fastapi","django","uvicorn","gunicorn","cloudflared","ngrok","filebrowser","nextcloud","owncloud","minio","adult bot","porn bot","xxx bot")
+ forbidden=("cloudflared","ngrok","filebrowser","nextcloud","owncloud","minio","hosting panel","file hosting","bot manager","adult bot","porn bot","xxx bot","pornhub","xvideos")
  if any(x in sample for x in forbidden):
   raise ValueError("এই ফাইলে নিষিদ্ধ Hosting/Panel/Adult service package বা pattern পাওয়া গেছে।")
 
