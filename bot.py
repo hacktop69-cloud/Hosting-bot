@@ -10,7 +10,12 @@ DATA=Path(os.getenv("DATA_DIR","/data")); UP=DATA/"uploads"; DB=DATA/"nexhost.sq
 UP.mkdir(parents=True,exist_ok=True)
 logging.basicConfig(level=logging.INFO)
 PLANS={"free":("Free",20,100,1,3),"30":("Starter",70,250,1,30),"100":("Pro",250,1024,5,30)}
-MENU=ReplyKeyboardMarkup([[KeyboardButton("📤 Upload File"),KeyboardButton("📁 Check Files")],[KeyboardButton("💎 Buy Premium"),KeyboardButton("👤 My Account")],[KeyboardButton("🖥 Server Status"),KeyboardButton("🎁 Refer & Earn")],[KeyboardButton("📦 Install Packages"),KeyboardButton("☎️ Contact Support")]],resize_keyboard=True)
+MENU=ReplyKeyboardMarkup([
+ [KeyboardButton("📤 Upload File",style="success"),KeyboardButton("📁 Check Files",style="success")],
+ [KeyboardButton("💎 Buy Premium",style="primary"),KeyboardButton("👤 My Account",style="primary")],
+ [KeyboardButton("🖥 Server Status",style="success"),KeyboardButton("🎁 Refer & Earn",style="success")],
+ [KeyboardButton("📦 Install Packages",style="primary"),KeyboardButton("☎️ Contact Support",style="danger")]
+],resize_keyboard=True)
 def conn():
  c=sqlite3.connect(DB); c.row_factory=sqlite3.Row; return c
 def now(): return datetime.now(timezone.utc)
