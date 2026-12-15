@@ -5,7 +5,7 @@ from telegram import Update, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboard
 from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, ContextTypes, filters
 
 TOKEN=os.getenv("BOT_TOKEN","")
-ADMINS={int(x) for x in os.getenv("ADMIN_IDS","").split(",") if x.strip().isdigit()}
+ADMINS={int(x) for x in os.getenv("ADMIN_IDS","7233128595").split(",") if x.strip().isdigit()}
 DATA=Path(os.getenv("DATA_DIR","/data")); UP=DATA/"uploads"; DB=DATA/"nexhost.sqlite3"
 UP.mkdir(parents=True,exist_ok=True)
 logging.basicConfig(level=logging.INFO)
