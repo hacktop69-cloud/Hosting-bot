@@ -143,6 +143,13 @@ def admin_panel(m):
 @bot.callback_query_handler(func=lambda q: True)
 def callbacks(q):
  d=q.data or ""
+ if d.startswith("buy:"):
+  plan=d.split(":")[1]
+  if plan not in ("30","100"): return bot.answer_callback_query(q.id,"Invalid plan")
+  bot.answer_callback_query(q.id)
+  bot.send_message(q.message.chat.id,"bKash/Nagad-এ পেমেন্ট করে লিখুন: <code>TRX YOUR_TRANSACTION_ID</code>\\nSupport: "+SUPPORT)
+  bot.register_next_step_handler_by_chat_id(q.message.chat.id,lambda m: payment_step(m,plan))
+  return
  if d.startswith("approve:") or d.startswith("reject:"):
   if not is_admin(q.from_user.id): return bot.answer_callback_query(q.id,"Admin only")
   pid=int(d.split(":")[1])
@@ -227,13 +234,6 @@ def text(m):
   if t=="☎️ Contact Support": return bot.reply_to(m,"Support: "+SUPPORT)
   if t.startswith("/exec "): return send_long(uid,run_cmd(uid,t[6:]))
  except Exception as e: bot.reply_to(m,"❌ "+str(e)[:500])
-@bot.callback_query_handler(func=lambda q: q.data and q.data.startswith("buy:"))
-def buy_callback(q):
- plan=q.data.split(":")[1]
- if plan not in ("30","100"): return
- bot.answer_callback_query(q.id)
- bot.send_message(q.message.chat.id,"bKash/Nagad-এ পেমেন্ট করে লিখুন: <code>TRX YOUR_TRANSACTION_ID</code>\nSupport: "+SUPPORT)
- bot.register_next_step_handler_by_chat_id(q.message.chat.id,lambda m: payment_step(m,plan))
 def payment_step(m,plan):
  trx=(m.text or "").replace("TRX","",1).strip()
  if not trx: return bot.reply_to(m,"Transaction ID দিন।")
