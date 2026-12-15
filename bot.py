@@ -1,4 +1,4 @@
-import os, sqlite3, logging
+TOKEN=os.getenv("BOT_TOKEN","").strip()
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from telegram import Update, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
